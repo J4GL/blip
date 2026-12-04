@@ -339,6 +339,7 @@ static int run_loop(const run_opts *op) {
         int64_t t = now_real_ms();
         f[F_T_MS] = t;
         f[F_LAG_US] = lag > 0 ? lag : 0;
+        sampler_tick(smp, t);
         if (sampler_fast(smp, f) == 0) {
             cs_writer_add(wf, f);
             det_fast(dt, f);

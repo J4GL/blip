@@ -35,7 +35,7 @@ extern const char *const slow_cols[S_NCOLS];
 #define NAME_MAX_LEN  15   /* comm */
 #define GROUP_MAX_LEN 63
 #define TOP_N 5
-#define PROCS_MAX_ENTRIES (2 * TOP_N)
+#define PROCS_MAX_ENTRIES (3 * TOP_N)   /* top CPU ∪ top I/O processes, then top services */
 
 typedef struct {
     int32_t pid;

@@ -120,6 +120,41 @@ static void t_show(void) {
     free(out);
     t_rmrf(dir); free((void *)dir);
 
+    T_CASE("services win and keep their busiest process");
+    dir = make_data();
+    {
+        cs_writer *wp = cs_writer_open_procs(dir, CS_DEFAULT_LEVEL);
+        procs_row p;
+        memset(&p, 0, sizeof p);
+        p.t_ms = T0 + 1050; p.n = 2;
+        p.e[0].state = '-'; strcpy(p.e[0].name, "*"); strcpy(p.e[0].group, "x\"y"); p.e[0].cpu_ticks = 90;
+        p.e[1].state = '-'; strcpy(p.e[1].name, "*"); strcpy(p.e[1].group, "cron.service"); p.e[1].cpu_ticks = 20;
+        cs_writer_add_procs(wp, &p);
+        memset(&p, 0, sizeof p);
+        p.t_ms = T0 + 2050; p.n = 1;
+        p.e[0].state = '-'; strcpy(p.e[0].name, "*"); strcpy(p.e[0].group, "veille-openrouter.service"); p.e[0].cpu_ticks = 30;
+        cs_writer_add_procs(wp, &p);
+        cs_writer_close(wp);
+    }
+    t_write(dir, "events-20261120.jsonl",
+            "{\"type\":\"start\",\"t_ms\":1795185122000,\"reasons\":[\"psi_cpu\"],\"before\":[]}\n"
+            "{\"type\":\"end\",\"t_start_ms\":1795185122000,\"t_end_ms\":1795185122300,\"reasons\":{\"psi_cpu\":300},\"top\":[{\"name\":\"*\",\"group\":\"veille-openrouter.service\",\"cpu_ticks\":30,\"io_bytes\":0},{\"name\":\"python3\",\"group\":\"veille-openrouter.service\",\"cpu_ticks\":4,\"io_bytes\":0}]}\n");
+    a.dir = dir;
+    out = capture(do_show, &a, &rc);
+    CHECK_EQ(rc, 0);
+    n = 0;
+    for (char *l = strtok(out, "\n"); l && n < 16; l = strtok(NULL, "\n")) lines[n++] = l;
+    CHECK_EQ(n, 5);
+    if (n == 5) {
+        CHECK_STR(lines[0], "# event 2026-11-20T14:32:02Z +0.3s psi_cpu=300 top=python3@veille-openrouter.service");
+        int top = col_index(lines[1], "top");
+        char v[64];
+        field(lines[3], top, v, sizeof v); CHECK_STR(v, "yes@x\"y");
+        field(lines[4], top, v, sizeof v); CHECK_STR(v, "veille-openrouter.service");
+    }
+    free(out);
+    t_rmrf(dir); free((void *)dir);
+
     T_CASE("control bytes in a process name");
     dir = make_data_named("y\x1b]0;x\x07s");
     a.dir = dir;

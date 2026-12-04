@@ -1,4 +1,5 @@
 #include "sampler.h"
+#include "cgroup.h"
 #include "procfs.h"
 #include "util.h"
 #include <dirent.h>
@@ -43,6 +44,7 @@ struct sampler {
     int dc_next;
     int64_t last_scan_ms;
     int scanned;
+    cgwatch *cg;   /* NULL without a cgroup v2 tree */
 };
 
 typedef struct { int idx; int64_t cpu, io; } ranked;
@@ -88,6 +90,11 @@ sampler *sampler_open(const char *proc_root, const char *sys_root, const char *d
     if (!s->buf || !s->cur || !s->old || !s->pids) { sampler_close(s); return NULL; }
     for (int i = 0; i < FD_N; i++) s->fd[i] = open_rel(s, fd_paths[i]);
     if (sys_root) open_disks(s, sys_root);
+    if (sys_root) {
+        char cgroot[512];
+        snprintf(cgroot, sizeof cgroot, "%.400s/fs/cgroup", sys_root);
+        s->cg = cg_open(cgroot);
+    }
     if (s->ndisk && s->fd[FD_DISK] >= 0) { close(s->fd[FD_DISK]); s->fd[FD_DISK] = -1; }
     if (s->fd[FD_STAT] < 0) { sampler_close(s); return NULL; }
     long pg = sysconf(_SC_PAGESIZE);
@@ -106,6 +113,7 @@ void sampler_close(sampler *s) {
     for (int i = 0; i < FD_N; i++) if (s->fd[i] >= 0) close(s->fd[i]);
     for (int i = 0; i < s->ndisk; i++) close(s->disk_fd[i]);
     if (s->cur) for (int i = 0; i < s->ncur; i++) pentry_close(&s->cur[i]);
+    cg_close(s->cg);
     free(s->buf); free(s->cur); free(s->old); free(s->pids);
     free(s);
 }
@@ -215,6 +223,21 @@ static void pentry_group(sampler *s, pentry *e, int64_t ppid) {
     if (r == 1) docker_group(s, id, e->group, sizeof e->group);
 }
 
+void sampler_tick(sampler *s, int64_t t_ms) { cg_tick(s->cg, t_ms); }
+
+/* docker-<64 hex>.scope → docker:<name>, like the processes inside it */
+static void service_group(sampler *s, const char *name, char *group, size_t cap) {
+    size_t n = strlen(name);
+    if (n == 7 + 64 + 6 && !strncmp(name, "docker-", 7) && !strcmp(name + n - 6, ".scope")) {
+        char id[65];
+        memcpy(id, name + 7, 64);
+        id[64] = 0;
+        docker_group(s, id, group, cap);
+        return;
+    }
+    scopy(group, cap, name);
+}
+
 static int cmp_cpu(const void *a, const void *b) {
     const ranked *x = a, *y = b;
     return (y->cpu > x->cpu) - (y->cpu < x->cpu);
@@ -293,7 +316,7 @@ int sampler_procs(sampler *s, int64_t t_ms, procs_row *top, snapshot *snap) {
     if (snap) {
         snap->t_ms = t_ms;
         snap->n = 0;
-        for (int i = 0; i < nc && snap->n < SNAP_MAX_PROCS; i++) {
+        for (int i = 0; i < nc && snap->n < SNAP_MAX_PROCS - TOP_N; i++) {   /* room for the services */
             snap_proc *p = &snap->p[snap->n++];
             p->pid = s->cur[i].pid;
             p->state = info[i].st.state;
@@ -333,6 +356,30 @@ int sampler_procs(sampler *s, int64_t t_ms, procs_row *top, snapshot *snap) {
             scopy(pe->group, sizeof pe->group, s->cur[i].group);
             pe->cpu_ticks = info[i].d_cpu; pe->io_read = info[i].d_rd; pe->io_write = info[i].d_wr;
             pe->rss_kb = info[i].st.rss_kb;
+        }
+    }
+    cg_use use[TOP_N];
+    int nu = s->cg ? cg_take(s->cg, t_ms, use, TOP_N) : 0;
+    for (int u = 0; u < nu; u++) {
+        char group[GROUP_MAX_LEN + 1];
+        service_group(s, use[u].name, group, sizeof group);
+        if (top && top->n < PROCS_MAX_ENTRIES) {
+            proc_entry *pe = &top->e[top->n++];
+            memset(pe, 0, sizeof *pe);
+            pe->state = '-';
+            scopy(pe->name, sizeof pe->name, "*");
+            scopy(pe->group, sizeof pe->group, group);
+            pe->cpu_ticks = use[u].ticks;
+        }
+        if (snap && snap->n < SNAP_MAX_PROCS) {
+            snap_proc *p = &snap->p[snap->n++];
+            memset(p, 0, sizeof *p);
+            p->state = '-';
+            scopy(p->name, sizeof p->name, "*");
+            scopy(p->group, sizeof p->group, group);
+            int64_t pm = elapsed > 0 ? use[u].ticks * 10000 / elapsed : 0;
+            p->cpu_pm = (uint16_t)(pm > 65535 ? 65535 : pm);
+            p->cpu_ticks = use[u].ticks;
         }
     }
     s->last_scan_ms = t_ms;

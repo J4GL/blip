@@ -12,6 +12,8 @@ void sampler_close(sampler *s);
 int sampler_fast(sampler *s, int64_t *row);
 /* Fill slow columns from S_MEM_TOTAL_KB to S_LOAD1_X100. */
 int sampler_slow(sampler *s, int64_t *row);
-/* Scan processes: deltas since the previous scan. top and snap may be NULL. */
+/* Every fast tick: follows the services' cgroups (VPSMON-COLLECT-010). */
+void sampler_tick(sampler *s, int64_t t_ms);
+/* Scan processes: deltas since the previous scan, then the top services. top and snap may be NULL. */
 int sampler_procs(sampler *s, int64_t t_ms, procs_row *top, snapshot *snap);
 #endif

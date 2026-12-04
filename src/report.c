@@ -130,21 +130,46 @@ static long scan_events(const char *dir, int64_t from, int64_t to, line_cb cb, v
 
 typedef struct { FILE *out; int64_t ends[256]; int nends; int pass; } evctx;
 
-/* Prints a JSON string body (after its opening quote) for a terminal: spaces become '_', escapes and control
+/* Copies a JSON string body (after its opening quote) for a terminal: spaces become '_', escapes and control
  * bytes '?' (any local user picks its process name). Returns the position just after the closing quote. */
-static const char *put_json_str(FILE *o, const char *p) {
+static const char *json_term_str(const char *p, char *out, size_t cap) {
+    size_t n = 0;
     for (; *p && *p != '"'; p++) {
+        char c;
         if (*p == '\\' && p[1]) {
             p++;
-            if (*p == 'u') { for (int k = 0; k < 4 && p[1]; k++) p++; fputc('?', o); }
-            else fputc(*p == '"' || *p == '\\' || *p == '/' ? *p : '?', o);
+            if (*p == 'u') { for (int k = 0; k < 4 && p[1]; k++) p++; c = '?'; }
+            else c = *p == '"' || *p == '\\' || *p == '/' ? *p : '?';
         } else if (*p == ' ') {
-            fputc('_', o);
+            c = '_';
         } else {
-            fputc((unsigned char)*p < 0x20 || *p == 0x7f ? '?' : *p, o);
+            c = (unsigned char)*p < 0x20 || *p == 0x7f ? '?' : *p;
         }
+        if (n + 1 < cap) out[n++] = c;
     }
+    out[n] = 0;
     return *p ? p + 1 : p;
+}
+
+/* "name@group" for a process ("name" alone when the group is unknown), "group" for a whole service ("*"). */
+static void fmt_top(char *out, size_t cap, const char *name, const char *group) {
+    if (!strcmp(name, "*")) snprintf(out, cap, "%s", group);
+    else if (!group[0] || !strcmp(group, "-")) snprintf(out, cap, "%s", name);
+    else snprintf(out, cap, "%s@%s", name, group);
+}
+
+/* Reads entry i of an event's "top" array; 0 when there is none. */
+static int top_entry(const char *l, int i, char *name, size_t ncap, char *group, size_t gcap) {
+    const char *p = strstr(l, "\"top\":[");
+    if (!p) return 0;
+    for (int k = 0; k <= i; k++) {
+        p = strstr(p, "{\"name\":\"");
+        if (!p) return 0;
+        p = json_term_str(p + 9, name, ncap);
+        if (strncmp(p, ",\"group\":\"", 10)) return 0;
+        p = json_term_str(p + 10, group, gcap);
+    }
+    return 1;
 }
 
 static void print_event(const char *l, void *c) {
@@ -164,16 +189,19 @@ static void print_event(const char *l, void *c) {
             }
             if (*r) fputc(' ', e->out);
         }
-        const char *tp = strstr(l, "\"top\":[{\"name\":\"");
         fputs("top=", e->out);
-        if (tp) {
-            tp = put_json_str(e->out, tp + 16);
-            if (!strncmp(tp, ",\"group\":\"", 10) && strncmp(tp + 10, "-\"", 2)) {
-                fputc('@', e->out);
-                put_json_str(e->out, tp + 10);
-            }
-        } else {
+        char name[NAME_MAX_LEN * 6 + 1], group[GROUP_MAX_LEN * 6 + 1], n2[sizeof name], g2[sizeof group];
+        if (!top_entry(l, 0, name, sizeof name, group, sizeof group)) {
             fputc('-', e->out);
+        } else {
+            if (!strcmp(name, "*")) {   /* a whole service: name its busiest process when the event saw one */
+                for (int i = 1; top_entry(l, i, n2, sizeof n2, g2, sizeof g2); i++) {
+                    if (strcmp(n2, "*") && !strcmp(g2, group)) { scopy(name, sizeof name, n2); break; }
+                }
+            }
+            char shown[sizeof name + sizeof group + 1];
+            fmt_top(shown, sizeof shown, name, group);
+            fputs(shown, e->out);
         }
         fputc('\n', e->out);
     } else if (e->pass == 1 && strstr(l, "\"type\":\"start\"")) {
@@ -294,13 +322,23 @@ int rp_show(FILE *o, const char *dir, int64_t from, int64_t to, int64_t step) {
                 }
                 have_p = cs_piter_next(pi, pr);
             }
-            int best = -1;
-            for (int k = 0; k < nacc; k++) if (acc[k].cpu > 0 && (best < 0 || acc[k].cpu > acc[best].cpu)) best = k;
+            /* the busiest service wins (its CPU includes jobs too short for the process scan), shown with its
+             * busiest process when one was seen; older data without services: the busiest process */
+            int best = -1, svc = -1;
+            for (int k = 0; k < nacc; k++) {
+                if (acc[k].cpu <= 0) continue;
+                if (!strcmp(acc[k].name, "*")) { if (svc < 0 || acc[k].cpu > acc[svc].cpu) svc = k; }
+                else if (best < 0 || acc[k].cpu > acc[best].cpu) best = k;
+            }
+            if (svc >= 0) {
+                int proc = -1;
+                for (int k = 0; k < nacc; k++)
+                    if (acc[k].cpu > 0 && strcmp(acc[k].name, "*") && !strcmp(acc[k].group, acc[svc].group)
+                        && (proc < 0 || acc[k].cpu > acc[proc].cpu)) proc = k;
+                best = proc >= 0 ? proc : svc;
+            }
             if (best >= 0) {
-                if (strcmp(acc[best].group, "-") && acc[best].group[0])
-                    snprintf(b.top, sizeof b.top, "%s@%s", acc[best].name, acc[best].group);
-                else
-                    scopy(b.top, sizeof b.top, acc[best].name);
+                fmt_top(b.top, sizeof b.top, acc[best].name, acc[best].group);
                 for (char *q = b.top; *q; q++) { /* any local user picks its process name: no terminal escapes */
                     if (*q == ' ') *q = '_';
                     else if ((unsigned char)*q < 0x20 || *q == 0x7f) *q = '?';

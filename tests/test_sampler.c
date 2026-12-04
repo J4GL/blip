@@ -100,6 +100,37 @@ static void t_sampler(void) {
     int yes_pm = -1;
     for (int i = 0; i < snap->n; i++) if (!strcmp(snap->p[i].name, "yes")) yes_pm = snap->p[i].cpu_pm;
     CHECK_EQ(yes_pm, 500);         /* 50 ticks in 1 s = 50 % = 500 per mille */
+    T_CASE("services from cgroups");
+    char *cg = t_tmpdir();
+    const char *dock = "fs/cgroup/system.slice/docker-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.scope/cpu.stat";
+    t_write(cg, "fs/cgroup/system.slice/myapp.service/cpu.stat", "usage_usec 1000000\n");
+    t_write(cg, dock, "usage_usec 50000\n");
+    sampler *sc = sampler_open(root, cg, docker);
+    CHECK(sc != NULL);
+    if (sc) {
+        procs_row tc;
+        snapshot *sn = calloc(1, sizeof *sn);
+        sampler_tick(sc, 1000);
+        CHECK_EQ(sampler_procs(sc, 1000, &tc, sn), 0);
+        t_write(cg, "fs/cgroup/system.slice/myapp.service/cpu.stat", "usage_usec 1600000\n");
+        t_write(cg, dock, "usage_usec 70000\n");
+        sampler_tick(sc, 1500);
+        CHECK_EQ(sampler_procs(sc, 2000, &tc, sn), 0);
+        CHECK(tc.n >= 2 && sn->n >= 2);
+        if (tc.n >= 2 && sn->n >= 2) {
+            const proc_entry *a = &tc.e[tc.n - 2], *b = &tc.e[tc.n - 1];
+            CHECK_STR(a->name, "*"); CHECK_STR(a->group, "myapp.service"); CHECK_EQ(a->cpu_ticks, 60);
+            CHECK_EQ(a->pid, 0); CHECK_EQ(a->state, '-');
+            CHECK_STR(b->name, "*"); CHECK_STR(b->group, "docker:web-nginx"); CHECK_EQ(b->cpu_ticks, 2);
+            const snap_proc *c = &sn->p[sn->n - 2], *d = &sn->p[sn->n - 1];
+            CHECK_STR(c->name, "*"); CHECK_STR(c->group, "myapp.service"); CHECK_EQ(c->cpu_ticks, 60);
+            CHECK_EQ(c->pid, 0); CHECK_EQ(c->state, '-');
+            CHECK_STR(d->group, "docker:web-nginx"); CHECK_EQ(d->cpu_ticks, 2);
+        }
+        free(sn);
+        sampler_close(sc);
+    }
+    t_rmrf(cg); free(cg);
     T_CASE("process exit");
     const char *pids[] = { "1", "100", "200", "300" };
     for (int i = 0; i < 4; i++) { /* all processes exit: open fds must be dropped, no crash */
