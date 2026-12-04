@@ -55,6 +55,7 @@ static char *make_data_named(const char *yes_name) {
     t_write(dir, "events-20261120.jsonl",
             "{\"type\":\"start\",\"t_ms\":1795185121000,\"reasons\":[\"steal\"],\"before\":[]}\n"
             "{\"type\":\"end\",\"t_start_ms\":1795185121000,\"t_end_ms\":1795185121900,\"reasons\":{\"steal\":500},\"top\":[{\"name\":\"yes\",\"group\":\"-\",\"cpu_ticks\":80,\"io_bytes\":0}]}\n"
+            "{\"type\":\"end\",\"t_start_ms\":1795185122000,\"t_end_ms\":1795185122500,\"reasons\":{\"psi_cpu\":600},\"top\":[{\"name\":\"python3\",\"group\":\"veille.service\",\"cpu_ticks\":9,\"io_bytes\":0}]}\n"
             "{\"type\":\"start\",\"t_ms\":1795100000000,\"reasons\":[\"lag\"],\"before\":[]}\n");
     return dir;
 }
@@ -98,9 +99,12 @@ static void t_show(void) {
     char *lines[16];
     int n = 0;
     for (char *l = strtok(out, "\n"); l && n < 16; l = strtok(NULL, "\n")) lines[n++] = l;
-    CHECK_EQ(n, 5);
-    if (n == 5) {
-        CHECK(!strncmp(lines[0], "# event 2026-11-20T14:32:01Z +0.9s steal=500 top=yes", 52));
+    CHECK_EQ(n, 6);
+    if (n == 6) {
+        CHECK_STR(lines[0], "# event 2026-11-20T14:32:01Z +0.9s steal=500 top=yes");
+        CHECK_STR(lines[1], "# event 2026-11-20T14:32:02Z +0.5s psi_cpu=600 top=python3@veille.service");
+        for (int i = 1; i + 1 < n; i++) lines[i] = lines[i + 1];
+        n--;
         int stl = col_index(lines[1], "stl"), mem = col_index(lines[1], "memMB"), tcp = col_index(lines[1], "tcp"),
             top = col_index(lines[1], "top");
         CHECK(stl >= 0 && mem >= 0 && tcp >= 0 && top >= 0);
@@ -108,7 +112,7 @@ static void t_show(void) {
         field(lines[3], stl, v, sizeof v); CHECK_STR(v, "50");
         field(lines[3], mem, v, sizeof v); CHECK_STR(v, "292");
         field(lines[3], tcp, v, sizeof v); CHECK_STR(v, "1.2");
-        field(lines[3], top, v, sizeof v); CHECK_STR(v, "yes");
+        field(lines[3], top, v, sizeof v); CHECK_STR(v, "yes@x\"y");
         field(lines[2], stl, v, sizeof v); CHECK_STR(v, "0");
         field(lines[4], stl, v, sizeof v); CHECK_STR(v, "0");
         field(lines[2], 0, v, sizeof v); CHECK_STR(v, "14:32:00");
@@ -124,7 +128,7 @@ static void t_show(void) {
     int ctl = 0;
     for (const char *q = out; *q; q++) if ((unsigned char)*q < 0x20 && *q != '\n') ctl = 1;
     CHECK(!ctl);
-    CHECK(strstr(out, " y?]0;x?s\n") != NULL);
+    CHECK(strstr(out, " y?]0;x?s@x\"y\n") != NULL);
     free(out);
     t_rmrf(dir); free((void *)dir);
 }

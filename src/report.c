@@ -130,6 +130,23 @@ static long scan_events(const char *dir, int64_t from, int64_t to, line_cb cb, v
 
 typedef struct { FILE *out; int64_t ends[256]; int nends; int pass; } evctx;
 
+/* Prints a JSON string body (after its opening quote) for a terminal: spaces become '_', escapes and control
+ * bytes '?' (any local user picks its process name). Returns the position just after the closing quote. */
+static const char *put_json_str(FILE *o, const char *p) {
+    for (; *p && *p != '"'; p++) {
+        if (*p == '\\' && p[1]) {
+            p++;
+            if (*p == 'u') { for (int k = 0; k < 4 && p[1]; k++) p++; fputc('?', o); }
+            else fputc(*p == '"' || *p == '\\' || *p == '/' ? *p : '?', o);
+        } else if (*p == ' ') {
+            fputc('_', o);
+        } else {
+            fputc((unsigned char)*p < 0x20 || *p == 0x7f ? '?' : *p, o);
+        }
+    }
+    return *p ? p + 1 : p;
+}
+
 static void print_event(const char *l, void *c) {
     evctx *e = c;
     if (strstr(l, "\"type\":\"end\"")) {
@@ -150,7 +167,11 @@ static void print_event(const char *l, void *c) {
         const char *tp = strstr(l, "\"top\":[{\"name\":\"");
         fputs("top=", e->out);
         if (tp) {
-            for (tp += 16; *tp && *tp != '"'; tp++) fputc(*tp == ' ' ? '_' : *tp, e->out);
+            tp = put_json_str(e->out, tp + 16);
+            if (!strncmp(tp, ",\"group\":\"", 10) && strncmp(tp + 10, "-\"", 2)) {
+                fputc('@', e->out);
+                put_json_str(e->out, tp + 10);
+            }
         } else {
             fputc('-', e->out);
         }
@@ -172,10 +193,10 @@ typedef struct {
     long nf;
     int64_t mem_min, retr, probe[3], req, p99;
     int probe_fail[3], probe_any[3], ns;
-    char top[NAME_MAX_LEN + 1];
+    char top[NAME_MAX_LEN + GROUP_MAX_LEN + 2];
 } bucket;
 
-typedef struct { char name[NAME_MAX_LEN + 1]; int64_t cpu; } tacc;
+typedef struct { char name[NAME_MAX_LEN + 1]; char group[GROUP_MAX_LEN + 1]; int64_t cpu; } tacc;
 
 static void put_probe(FILE *o, const bucket *b, int i) {
     if (!b->probe_any[i]) fputs("    -", o);
@@ -262,8 +283,13 @@ int rp_show(FILE *o, const char *dir, int64_t from, int64_t to, int64_t step) {
             while (have_p && pr->t_ms < be) {
                 for (int i = 0; i < pr->n && pr->t_ms >= from + cur_b * step; i++) {
                     int k = 0;
-                    while (k < nacc && strcmp(acc[k].name, pr->e[i].name)) k++;
-                    if (k == nacc && nacc < 64) { scopy(acc[k].name, sizeof acc[k].name, pr->e[i].name); acc[k].cpu = 0; nacc++; }
+                    while (k < nacc && (strcmp(acc[k].name, pr->e[i].name) || strcmp(acc[k].group, pr->e[i].group))) k++;
+                    if (k == nacc && nacc < 64) {
+                        scopy(acc[k].name, sizeof acc[k].name, pr->e[i].name);
+                        scopy(acc[k].group, sizeof acc[k].group, pr->e[i].group);
+                        acc[k].cpu = 0;
+                        nacc++;
+                    }
                     if (k < nacc) acc[k].cpu += pr->e[i].cpu_ticks;
                 }
                 have_p = cs_piter_next(pi, pr);
@@ -271,7 +297,10 @@ int rp_show(FILE *o, const char *dir, int64_t from, int64_t to, int64_t step) {
             int best = -1;
             for (int k = 0; k < nacc; k++) if (acc[k].cpu > 0 && (best < 0 || acc[k].cpu > acc[best].cpu)) best = k;
             if (best >= 0) {
-                scopy(b.top, sizeof b.top, acc[best].name);
+                if (strcmp(acc[best].group, "-") && acc[best].group[0])
+                    snprintf(b.top, sizeof b.top, "%s@%s", acc[best].name, acc[best].group);
+                else
+                    scopy(b.top, sizeof b.top, acc[best].name);
                 for (char *q = b.top; *q; q++) { /* any local user picks its process name: no terminal escapes */
                     if (*q == ' ') *q = '_';
                     else if ((unsigned char)*q < 0x20 || *q == 0x7f) *q = '?';
