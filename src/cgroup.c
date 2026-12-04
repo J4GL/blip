@@ -49,14 +49,40 @@ static int ends_with(const char *s, const char *suffix) {
     return n >= k && !strcmp(s + n - k, suffix);
 }
 
+static void drop(cgent *c) {
+    c->gone = 1;   /* its last read stays; counted at the next take */
+    close(c->fd);
+    c->fd = -1;
+}
+
+static int open_stat(const cgwatch *w, const char *rel) {
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%.159s/cpu.stat", w->root, rel);   /* rel < CG_REL_MAX */
+    return open(path, O_RDONLY | O_CLOEXEC);
+}
+
+/* Reads the counter again. When the cgroup no longer answers (removed, perhaps recreated under the same name),
+ * its path is opened again; a counter that went down is a new one: what was pending is kept and the count goes
+ * on from its value. Still unreadable: dropped, counted one last time at the next take. */
+static void update(const cgwatch *w, cgent *c) {
+    int64_t u = read_usage(c->fd);
+    if (u < 0) {
+        int fd = open_stat(w, c->rel);
+        if (fd >= 0) u = read_usage(fd);
+        if (u < 0) { if (fd >= 0) close(fd); drop(c); return; }
+        close(c->fd);
+        c->fd = fd;
+    }
+    if (u < c->last) c->base -= c->last;
+    c->last = u;
+}
+
 static void found(cgwatch *w, const char *rel, const char *name, int64_t now_ms) {
     for (int i = 0; i < w->n; i++) {
         if (!w->e[i].gone && !strcmp(w->e[i].rel, rel)) { w->e[i].seen = 1; return; }
     }
     if (w->n == CG_MAX || strlen(rel) >= CG_REL_MAX) return;
-    char path[1024];
-    snprintf(path, sizeof path, "%s/%.159s/cpu.stat", w->root, rel);   /* rel < CG_REL_MAX, checked above */
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open_stat(w, rel);   /* rel < CG_REL_MAX, checked above */
     if (fd < 0) return;
     int64_t u = read_usage(fd);
     if (u < 0) { close(fd); return; }
@@ -85,22 +111,6 @@ static void scan_dir(cgwatch *w, const char *dir, int only_scopes, int64_t now_m
         found(w, rel, de->d_name, now_ms);
     }
     closedir(d);
-}
-
-static void drop(cgent *c) {
-    c->gone = 1;   /* its last read stays; counted at the next take */
-    close(c->fd);
-    c->fd = -1;
-}
-
-/* Reads the counter again. A cgroup that no longer answers (removed, then perhaps recreated under the same
- * name) is dropped so that the next scan finds the new one; a counter that went down was reset: what was
- * pending is kept and the new count starts from 0. */
-static void update(cgent *c) {
-    int64_t u = read_usage(c->fd);
-    if (u < 0) { drop(c); return; }
-    if (u < c->last) c->base -= c->last;
-    c->last = u;
 }
 
 static void rescan(cgwatch *w, int64_t now_ms) {
@@ -154,7 +164,7 @@ void cg_tick(cgwatch *w, int64_t now_ms) {
     for (int i = 0; i < w->n; i++) {
         cgent *c = &w->e[i];
         if (c->gone || now_ms - c->born_ms >= YOUNG_MS) continue;
-        update(c);
+        update(w, c);
     }
 }
 
@@ -171,7 +181,7 @@ int cg_take(cgwatch *w, int64_t now_ms, cg_use *out, int max) {
     int na = 0, keep = 0;
     for (int i = 0; i < w->n; i++) {
         cgent *c = &w->e[i];
-        if (!c->gone) update(c);
+        if (!c->gone) update(w, c);
         int64_t ticks = (c->last - c->base) / USEC_PER_TICK;
         if (ticks > 0) {
             scopy(all[na].name, sizeof all[na].name, c->name);
