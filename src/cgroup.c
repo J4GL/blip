@@ -1,6 +1,7 @@
 #include "cgroup.h"
 #include "util.h"
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +32,7 @@ struct cgwatch {
     cgent *e;
     int n, started;
     int ino, dirty;        /* inotify fd (-1: list at every tick) / a cgroup appeared or went */
+    int blind;             /* a directory could not be watched: list at every tick */
     long scans;
     cgdir dirs[WATCH_MAX];
     int ndirs;
@@ -110,9 +112,9 @@ static void found(cgwatch *w, const char *rel, const char *name, int64_t now_ms)
 static void watch(cgwatch *w, const char *path, const char *rel) {
     if (w->ino < 0) return;
     int wd = inotify_add_watch(w->ino, path, IN_CREATE | IN_DELETE | IN_ONLYDIR);
-    if (wd < 0) return;
+    if (wd < 0) { if (errno != ENOENT) w->blind = 1; return; }   /* missing: its parent tells when it comes */
     for (int i = 0; i < w->ndirs; i++) if (w->dirs[i].wd == wd) return;
-    if (w->ndirs == WATCH_MAX) { inotify_rm_watch(w->ino, wd); return; }
+    if (w->ndirs == WATCH_MAX) { inotify_rm_watch(w->ino, wd); w->blind = 1; return; }
     w->dirs[w->ndirs].wd = wd;
     scopy(w->dirs[w->ndirs].rel, sizeof w->dirs[w->ndirs].rel, rel);
     w->ndirs++;
@@ -136,6 +138,7 @@ static void scan_dir(cgwatch *w, const char *dir, int only_scopes, int64_t now_m
 
 static void rescan(cgwatch *w, int64_t now_ms) {
     for (int i = 0; i < w->n; i++) w->e[i].seen = 0;
+    w->blind = 0;
     scan_dir(w, "", 1, now_ms);
     scan_dir(w, "system.slice", 0, now_ms);
     char path[512];
@@ -164,7 +167,8 @@ static void rescan(cgwatch *w, int64_t now_ms) {
 /* Reads the pending inotify events: a cgroup removed is dropped at once (one created again under the same name
  * is then a new one), and any change asks for a new listing. */
 static void drain(cgwatch *w) {
-    if (w->ino < 0) { w->dirty = 1; return; }
+    if (w->ino < 0 || w->blind) w->dirty = 1;
+    if (w->ino < 0) return;
     _Alignas(struct inotify_event) char buf[4096];
     ssize_t r;
     while ((r = read(w->ino, buf, sizeof buf)) > 0) {
