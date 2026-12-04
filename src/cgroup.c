@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -12,6 +13,7 @@
 #define CG_REL_MAX  160
 #define YOUNG_MS    2000      /* read every tick while this young: a short job ends before the next take */
 #define USEC_PER_TICK 10000   /* USER_HZ = 100 */
+#define WATCH_MAX   32
 
 typedef struct {
     char rel[CG_REL_MAX];          /* path below the root, the key */
@@ -22,10 +24,16 @@ typedef struct {
     int seen, gone;
 } cgent;
 
+typedef struct { int wd; char rel[CG_REL_MAX]; } cgdir;   /* a watched directory */
+
 struct cgwatch {
     char root[256];
     cgent *e;
     int n, started;
+    int ino, dirty;        /* inotify fd (-1: list at every tick) / a cgroup appeared or went */
+    long scans;
+    cgdir dirs[WATCH_MAX];
+    int ndirs;
 };
 
 static int64_t read_usage(int fd) {
@@ -98,9 +106,22 @@ static void found(cgwatch *w, const char *rel, const char *name, int64_t now_ms)
 }
 
 /* Lists the children of root/<dir>; keep(name) chooses which. */
+/* Watched before it is listed, so that a cgroup created meanwhile is not missed. */
+static void watch(cgwatch *w, const char *path, const char *rel) {
+    if (w->ino < 0) return;
+    int wd = inotify_add_watch(w->ino, path, IN_CREATE | IN_DELETE | IN_ONLYDIR);
+    if (wd < 0) return;
+    for (int i = 0; i < w->ndirs; i++) if (w->dirs[i].wd == wd) return;
+    if (w->ndirs == WATCH_MAX) { inotify_rm_watch(w->ino, wd); return; }
+    w->dirs[w->ndirs].wd = wd;
+    scopy(w->dirs[w->ndirs].rel, sizeof w->dirs[w->ndirs].rel, rel);
+    w->ndirs++;
+}
+
 static void scan_dir(cgwatch *w, const char *dir, int only_scopes, int64_t now_ms) {
     char path[1024], rel[1024];
     snprintf(path, sizeof path, "%s%s%s", w->root, dir[0] ? "/" : "", dir);
+    watch(w, path, dir);
     DIR *d = opendir(path);
     if (!d) return;
     struct dirent *de;
@@ -119,6 +140,7 @@ static void rescan(cgwatch *w, int64_t now_ms) {
     scan_dir(w, "system.slice", 0, now_ms);
     char path[512];
     snprintf(path, sizeof path, "%s/user.slice", w->root);
+    watch(w, path, "user.slice");
     DIR *d = opendir(path);
     if (d) {
         struct dirent *de;
@@ -135,7 +157,42 @@ static void rescan(cgwatch *w, int64_t now_ms) {
         if (!c->gone && !c->seen) drop(c);
     }
     w->started = 1;
+    w->dirty = 0;
+    w->scans++;
 }
+
+/* Reads the pending inotify events: a cgroup removed is dropped at once (one created again under the same name
+ * is then a new one), and any change asks for a new listing. */
+static void drain(cgwatch *w) {
+    if (w->ino < 0) { w->dirty = 1; return; }
+    _Alignas(struct inotify_event) char buf[4096];
+    ssize_t r;
+    while ((r = read(w->ino, buf, sizeof buf)) > 0) {
+        for (char *p = buf; p < buf + r;) {
+            const struct inotify_event *ev = (const struct inotify_event *)(void *)p;
+            p += sizeof *ev + ev->len;
+            if (ev->mask & IN_Q_OVERFLOW) { w->dirty = 1; continue; }
+            int d = -1;
+            for (int i = 0; i < w->ndirs; i++) if (w->dirs[i].wd == ev->wd) d = i;
+            if (d < 0) continue;
+            if (ev->mask & IN_IGNORED) { w->dirs[d] = w->dirs[--w->ndirs]; continue; }
+            if (!(ev->mask & (IN_CREATE | IN_DELETE)) || !ev->len) continue;
+            w->dirty = 1;
+            if (!(ev->mask & IN_DELETE)) continue;
+            char rel[CG_REL_MAX * 2];
+            snprintf(rel, sizeof rel, "%s%s%s", w->dirs[d].rel, w->dirs[d].rel[0] ? "/" : "", ev->name);
+            for (int i = 0; i < w->n; i++) if (!w->e[i].gone && !strcmp(w->e[i].rel, rel)) drop(&w->e[i]);
+        }
+    }
+}
+
+/* Lists the cgroups again only when one appeared or went (always without inotify). */
+static void refresh(cgwatch *w, int64_t now_ms) {
+    drain(w);
+    if (w->dirty) rescan(w, now_ms);
+}
+
+long cg_scans(const cgwatch *w) { return w ? w->scans : 0; }
 
 cgwatch *cg_open(const char *root) {
     if (!root || !root[0]) return NULL;
@@ -148,19 +205,22 @@ cgwatch *cg_open(const char *root) {
     w->e = calloc(CG_MAX, sizeof *w->e);
     if (!w->e) { free(w); return NULL; }
     scopy(w->root, sizeof w->root, root);
+    w->ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    w->dirty = 1;
     return w;
 }
 
 void cg_close(cgwatch *w) {
     if (!w) return;
     for (int i = 0; i < w->n; i++) if (w->e[i].fd >= 0) close(w->e[i].fd);
+    if (w->ino >= 0) close(w->ino);
     free(w->e);
     free(w);
 }
 
 void cg_tick(cgwatch *w, int64_t now_ms) {
     if (!w) return;
-    rescan(w, now_ms);
+    refresh(w, now_ms);
     for (int i = 0; i < w->n; i++) {
         cgent *c = &w->e[i];
         if (c->gone || now_ms - c->born_ms >= YOUNG_MS) continue;
@@ -176,7 +236,7 @@ static int cmp_use(const void *a, const void *b) {
 
 int cg_take(cgwatch *w, int64_t now_ms, cg_use *out, int max) {
     if (!w || max <= 0) return 0;
-    rescan(w, now_ms);
+    refresh(w, now_ms);
     static cg_use all[CG_MAX];
     int na = 0, keep = 0;
     for (int i = 0; i < w->n; i++) {

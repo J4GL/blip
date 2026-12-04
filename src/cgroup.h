@@ -15,4 +15,6 @@ void cg_close(cgwatch *w);
 void cg_tick(cgwatch *w, int64_t now_ms);
 /* CPU ticks (USER_HZ) per service since the previous take, the busiest first, at most max, zeros left out. */
 int cg_take(cgwatch *w, int64_t now_ms, cg_use *out, int max);
+/* How many times the cgroup directories were listed (VPSMON-COLLECT-010). */
+long cg_scans(const cgwatch *w);
 #endif

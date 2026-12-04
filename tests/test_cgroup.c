@@ -71,14 +71,28 @@ static void t_cgroup(void) {
     CHECK_EQ(n, 1);
     if (n == 1) { CHECK_STR(u[0].name, "old.service"); CHECK_EQ(u[0].ticks, 20); }
 
-    T_CASE("unreadable cgroup found again");
-    t_write(root, "system.slice/old.service/cpu.stat", "gone\n");
-    cg_tick(w, 6100);
+    T_CASE("removed and created again");
+    char olddir[600];
+    snprintf(olddir, sizeof olddir, "%s/system.slice/old.service", root);
+    t_rmrf(olddir);
     usage(root, "system.slice/old.service", 30000);
     cg_tick(w, 6200);
     n = cg_take(w, 7000, u, 5);
     CHECK_EQ(n, 1);
     if (n == 1) { CHECK_STR(u[0].name, "old.service"); CHECK_EQ(u[0].ticks, 3); }
+
+    T_CASE("no listing while nothing appears");
+    long scans = cg_scans(w);
+    for (int k = 1; k <= 10; k++) {
+        usage(root, "system.slice/old.service", 30000 + k * 10000);
+        cg_tick(w, 7000 + k * 100);
+    }
+    CHECK_EQ(cg_scans(w), scans);
+
+    T_CASE("a new cgroup is listed");
+    usage(root, "user.slice/user-1000.slice/session-9.scope", 0);
+    cg_tick(w, 8100);
+    CHECK_EQ(cg_scans(w), scans + 1);
 
     cg_close(w);
     t_rmrf(root); free(root);
