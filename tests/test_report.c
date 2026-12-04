@@ -21,6 +21,8 @@ static void t_times(void) {
     for (size_t i = 0; i < sizeof d / sizeof *d; i++) { T_CASE(d[i].in); CHECK_EQ(rp_parse_duration(d[i].in), d[i].want); }
 }
 
+static int with_services;   /* make_data adds service entries (*) */
+
 static char *make_data_named(const char *yes_name) {
     char *dir = t_tmpdir();
     cs_writer *wf = cs_writer_open_numeric(dir, "fast", fast_cols, F_NCOLS, 300, CS_DEFAULT_LEVEL);
@@ -38,15 +40,28 @@ static char *make_data_named(const char *yes_name) {
             s[S_MEM_AVAIL_KB] = 300000;
             s[S_PROBE_TCP_US] = 1200; s[S_PROBE_GW_US] = PROBE_FAIL; s[S_PROBE_EXT_US] = PROBE_DISABLED;
             cs_writer_add(ws, s);
+        }
+        /* process scans at 0.4, 1.4, 2.4 and 2.9 s: each counts what was used since the previous one */
+        if (r % 10 == 4 || r == 29) {
             procs_row p;
             memset(&p, 0, sizeof p);
             p.t_ms = f[F_T_MS];
-            if (r == 10) {
+            if (r == 24) {
                 p.n = 2;
                 p.e[0].pid = 100; p.e[0].state = 'R'; scopy(p.e[0].name, sizeof p.e[0].name, yes_name); strcpy(p.e[0].group, "x\"y");
                 p.e[0].cpu_ticks = 80;
                 p.e[1].pid = 7; p.e[1].state = 'S'; strcpy(p.e[1].name, "a,b"); strcpy(p.e[1].group, "-");
                 p.e[1].cpu_ticks = 1;
+                if (with_services) {
+                    p.n = 4;
+                    p.e[2].state = '-'; strcpy(p.e[2].name, "*"); strcpy(p.e[2].group, "x\"y"); p.e[2].cpu_ticks = 90;
+                    p.e[3].state = '-'; strcpy(p.e[3].name, "*"); strcpy(p.e[3].group, "cron.service"); p.e[3].cpu_ticks = 20;
+                }
+            }
+            if (r == 29 && with_services) {
+                p.n = 1;
+                p.e[0].state = '-'; strcpy(p.e[0].name, "*"); strcpy(p.e[0].group, "veille-openrouter.service");
+                p.e[0].cpu_ticks = 30;
             }
             cs_writer_add_procs(wp, &p);
         }
@@ -121,21 +136,9 @@ static void t_show(void) {
     t_rmrf(dir); free((void *)dir);
 
     T_CASE("services win and keep their busiest process");
+    with_services = 1;
     dir = make_data();
-    {
-        cs_writer *wp = cs_writer_open_procs(dir, CS_DEFAULT_LEVEL);
-        procs_row p;
-        memset(&p, 0, sizeof p);
-        p.t_ms = T0 + 1050; p.n = 2;
-        p.e[0].state = '-'; strcpy(p.e[0].name, "*"); strcpy(p.e[0].group, "x\"y"); p.e[0].cpu_ticks = 90;
-        p.e[1].state = '-'; strcpy(p.e[1].name, "*"); strcpy(p.e[1].group, "cron.service"); p.e[1].cpu_ticks = 20;
-        cs_writer_add_procs(wp, &p);
-        memset(&p, 0, sizeof p);
-        p.t_ms = T0 + 2050; p.n = 1;
-        p.e[0].state = '-'; strcpy(p.e[0].name, "*"); strcpy(p.e[0].group, "veille-openrouter.service"); p.e[0].cpu_ticks = 30;
-        cs_writer_add_procs(wp, &p);
-        cs_writer_close(wp);
-    }
+    with_services = 0;
     t_write(dir, "events-20261120.jsonl",
             "{\"type\":\"start\",\"t_ms\":1795185122000,\"reasons\":[\"psi_cpu\"],\"before\":[]}\n"
             "{\"type\":\"end\",\"t_start_ms\":1795185122000,\"t_end_ms\":1795185122300,\"reasons\":{\"psi_cpu\":300},\"top\":[{\"name\":\"*\",\"group\":\"veille-openrouter.service\",\"cpu_ticks\":30,\"io_bytes\":0},{\"name\":\"python3\",\"group\":\"veille-openrouter.service\",\"cpu_ticks\":4,\"io_bytes\":0}]}\n");
@@ -190,7 +193,7 @@ static void t_export(void) {
     out = capture(do_export, &a, &rc);
     CHECK_EQ(rc, 2);
     CHECK(!strncmp(out, "t_ms,pid,name,group,state,cpu_ticks,io_read,io_write,rss_kb\n", 59));
-    CHECK(strstr(out, "1795185121000,100,yes,\"x\"\"y\",R,80,0,0,0\n") != NULL);
+    CHECK(strstr(out, "1795185122400,100,yes,\"x\"\"y\",R,80,0,0,0\n") != NULL);
     CHECK(strstr(out, ",7,\"a,b\",-,S,1,") != NULL);
     free(out);
     T_CASE("events");

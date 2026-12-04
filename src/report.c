@@ -258,6 +258,13 @@ static void emit(FILE *o, const bucket *b, const int64_t *base, int with_ms) {
     fprintf(o, " %5lld %5lld %s\n", (long long)b->req, (long long)b->p99, b->top[0] ? b->top : "-");
 }
 
+/* A process scan counts what was used since the previous scan (at most 1 s back, the slowest scan pace): it is
+ * placed at the middle of that span, so that a job of 0.5 s just before a scan stays in its own second. */
+static int64_t scan_mid(int64_t prev, int64_t t) {
+    int64_t span = prev >= 0 && t > prev ? t - prev : 0;
+    return t - (span > 1000 ? 1000 : span) / 2;
+}
+
 int rp_show(FILE *o, const char *dir, int64_t from, int64_t to, int64_t step) {
     if (step <= 0 || to < from) return -1;
     from -= from % step; /* buckets on whole steps */
@@ -280,7 +287,7 @@ int rp_show(FILE *o, const char *dir, int64_t from, int64_t to, int64_t step) {
     int have_prev_slow = 0, have_base = 0;
     bucket b;
     memset(&b, 0, sizeof b);
-    int64_t cur_b = -1;
+    int64_t cur_b = -1, prev_pt = -1;
     int nacc = 0;
 
     for (;;) {
@@ -308,8 +315,9 @@ int rp_show(FILE *o, const char *dir, int64_t from, int64_t to, int64_t step) {
                 have_s = cs_iter_next(si, srow);
             }
             nacc = 0;
-            while (have_p && pr->t_ms < be) {
-                for (int i = 0; i < pr->n && pr->t_ms >= from + cur_b * step; i++) {
+            while (have_p && scan_mid(prev_pt, pr->t_ms) < be) {
+                int64_t mid = scan_mid(prev_pt, pr->t_ms);
+                for (int i = 0; i < pr->n && mid >= from + cur_b * step; i++) {
                     int k = 0;
                     while (k < nacc && (strcmp(acc[k].name, pr->e[i].name) || strcmp(acc[k].group, pr->e[i].group))) k++;
                     if (k == nacc && nacc < 64) {
@@ -320,6 +328,7 @@ int rp_show(FILE *o, const char *dir, int64_t from, int64_t to, int64_t step) {
                     }
                     if (k < nacc) acc[k].cpu += pr->e[i].cpu_ticks;
                 }
+                prev_pt = pr->t_ms;
                 have_p = cs_piter_next(pi, pr);
             }
             /* the busiest service wins (its CPU includes jobs too short for the process scan), shown with its
