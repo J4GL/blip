@@ -258,11 +258,10 @@ static void emit(FILE *o, const bucket *b, const int64_t *base, int with_ms) {
     fprintf(o, " %5lld %5lld %s\n", (long long)b->req, (long long)b->p99, b->top[0] ? b->top : "-");
 }
 
-/* A process scan counts what was used since the previous scan (at most 1 s back, the slowest scan pace): it is
- * placed at the middle of that span, so that a job of 0.5 s just before a scan stays in its own second. */
-static int64_t scan_mid(int64_t prev, int64_t t) {
-    int64_t span = prev >= 0 && t > prev ? t - prev : 0;
-    return t - (span > 1000 ? 1000 : span) / 2;
+/* A process scan counts what was used since the previous scan, at most 1 s back (the slowest scan pace; 1 s too
+ * when there is no previous scan). */
+static int64_t scan_span(int64_t prev, int64_t t) {
+    return prev >= 0 && t > prev && t - prev < 1000 ? t - prev : 1000;
 }
 
 int rp_show(FILE *o, const char *dir, int64_t from, int64_t to, int64_t step) {
@@ -315,9 +314,14 @@ int rp_show(FILE *o, const char *dir, int64_t from, int64_t to, int64_t step) {
                 have_s = cs_iter_next(si, srow);
             }
             nacc = 0;
-            while (have_p && scan_mid(prev_pt, pr->t_ms) < be) {
-                int64_t mid = scan_mid(prev_pt, pr->t_ms);
-                for (int i = 0; i < pr->n && mid >= from + cur_b * step; i++) {
+            /* each scan's CPU is shared among the buckets its span covers, in proportion (in ticks × 1000), so
+             * that a short job just after a scan still names the second it ran in */
+            int64_t bs = from + cur_b * step;
+            while (have_p) {
+                int64_t span = scan_span(prev_pt, pr->t_ms), st = pr->t_ms - span;
+                if (st >= be) break;
+                int64_t ov = (pr->t_ms < be ? pr->t_ms : be) - (st > bs ? st : bs);
+                for (int i = 0; i < pr->n && ov > 0; i++) {
                     int k = 0;
                     while (k < nacc && (strcmp(acc[k].name, pr->e[i].name) || strcmp(acc[k].group, pr->e[i].group))) k++;
                     if (k == nacc && nacc < 64) {
@@ -326,8 +330,9 @@ int rp_show(FILE *o, const char *dir, int64_t from, int64_t to, int64_t step) {
                         acc[k].cpu = 0;
                         nacc++;
                     }
-                    if (k < nacc) acc[k].cpu += pr->e[i].cpu_ticks;
+                    if (k < nacc) acc[k].cpu += pr->e[i].cpu_ticks * 1000 * ov / span;
                 }
+                if (pr->t_ms >= be) break;   /* also covers the next bucket */
                 prev_pt = pr->t_ms;
                 have_p = cs_piter_next(pi, pr);
             }

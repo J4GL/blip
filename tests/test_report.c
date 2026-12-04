@@ -22,6 +22,7 @@ static void t_times(void) {
 }
 
 static int with_services;   /* make_data adds service entries (*) */
+static int vps_phase;       /* make_data scans at .501 instead, as seen on the VPS */
 
 static char *make_data_named(const char *yes_name) {
     char *dir = t_tmpdir();
@@ -42,7 +43,19 @@ static char *make_data_named(const char *yes_name) {
             cs_writer_add(ws, s);
         }
         /* process scans at 0.4, 1.4, 2.4 and 2.9 s: each counts what was used since the previous one */
-        if (r % 10 == 4 || r == 29) {
+        if (vps_phase && r % 10 == 5) {
+            procs_row p;
+            memset(&p, 0, sizeof p);
+            p.t_ms = f[F_T_MS] + 1;
+            p.n = 1;
+            p.e[0].state = 'S'; strcpy(p.e[0].name, "btop"); strcpy(p.e[0].group, "session-157.scope"); p.e[0].cpu_ticks = 1;
+            if (r == 25) {
+                p.n = 2;
+                p.e[1].state = '-'; strcpy(p.e[1].name, "*"); strcpy(p.e[1].group, "veille-openrouter.service");
+                p.e[1].cpu_ticks = 27;
+            }
+            cs_writer_add_procs(wp, &p);
+        } else if (!vps_phase && (r % 10 == 4 || r == 29)) {
             procs_row p;
             memset(&p, 0, sizeof p);
             p.t_ms = f[F_T_MS];
@@ -61,7 +74,7 @@ static char *make_data_named(const char *yes_name) {
             if (r == 29 && with_services) {
                 p.n = 1;
                 p.e[0].state = '-'; strcpy(p.e[0].name, "*"); strcpy(p.e[0].group, "veille-openrouter.service");
-                p.e[0].cpu_ticks = 30;
+                p.e[0].cpu_ticks = 50;
             }
             cs_writer_add_procs(wp, &p);
         }
@@ -154,6 +167,24 @@ static void t_show(void) {
         char v[64];
         field(lines[3], top, v, sizeof v); CHECK_STR(v, "yes@x\"y");
         field(lines[4], top, v, sizeof v); CHECK_STR(v, "veille-openrouter.service");
+    }
+    free(out);
+    t_rmrf(dir); free((void *)dir);
+
+    T_CASE("a job just after a scan at .501");
+    vps_phase = 1;
+    dir = make_data();
+    vps_phase = 0;
+    a.dir = dir;
+    out = capture(do_show, &a, &rc);
+    CHECK_EQ(rc, 0);
+    n = 0;
+    for (char *l = strtok(out, "\n"); l && n < 16; l = strtok(NULL, "\n")) if (l[0] != '#') lines[n++] = l;
+    CHECK_EQ(n, 4);
+    if (n == 4) {
+        int top = col_index(lines[0], "top");
+        char v[64];
+        field(lines[2], top, v, sizeof v); CHECK_STR(v, "veille-openrouter.service");
     }
     free(out);
     t_rmrf(dir); free((void *)dir);
